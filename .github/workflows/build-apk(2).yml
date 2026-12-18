@@ -1,0 +1,165 @@
+name: Build Shahrnama Driver APK - FIX1
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build DRIVER4 debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+
+      - name: Check Android SDK 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?Android SDK is missing on this runner}"
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ] ||
+             [ ! -x "$ANDROID_HOME/build-tools/34.0.0/aapt2" ] ||
+             [ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]; then
+            sdkmanager --install 'platforms;android-35' 'build-tools;34.0.0' 'build-tools;35.0.0'
+          fi
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+
+      - name: Extract driver Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import hashlib, io, stat, sys, zipfile
+
+          # Exact DRIVER4 archive delivered for this workflow. The filename may
+          # contain a browser download suffix or be inside a repository folder.
+          expected = "799b64673e52ff919e6e55332f95b1a95538bbbaf34fd4df71aaec7f432f7505"
+          root = Path.cwd()
+          files = sorted(p for p in root.rglob("*") if p.is_file()
+                         and not p.is_symlink() and p.suffix.lower() == ".zip"
+                         and ".git" not in p.relative_to(root).parts
+                         and "build-source" not in p.relative_to(root).parts)
+          match = None
+          found = []
+          for p in files:
+              rel = p.relative_to(root).as_posix()
+              found.append(rel)
+              # Limit candidate size; the exact driver source is about 51 KB.
+              if p.stat().st_size > 5_000_000:
+                  continue
+              data = p.read_bytes()
+              if hashlib.sha256(data).hexdigest() == expected:
+                  match = (rel, data)
+                  break
+              # Also accept the supplied GitHub-ready outer ZIP without first
+              # extracting it; verify the inner archive's exact same digest.
+              if p.name.upper().startswith("SHAHRNAMA_DRIVER4_GITHUB_READY"):
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(data)) as z:
+                          for item in z.infolist():
+                              if (item.file_size > 1_000_000 or item.is_dir()
+                                  or PurePosixPath(item.filename).name.lower()[:13] != "driver-source"
+                                  or not item.filename.lower().endswith(".zip")):
+                                  continue
+                              inner = z.read(item)
+                              if hashlib.sha256(inner).hexdigest() == expected:
+                                  match = (rel + "::" + item.filename, inner)
+                                  break
+                      if match:
+                          break
+                  except (OSError, zipfile.BadZipFile, RuntimeError):
+                      pass
+
+          if not match:
+              print("::error::Correct DRIVER4 source ZIP was not found. Upload the supplied driver-source.zip (versionCode 4) and run the NEW workflow.")
+              print("ZIP files found:", ", ".join(found) if found else "(none)")
+              print("Expected SHA-256:", expected)
+              sys.exit(1)
+
+          name, data = match
+          print("Verified DRIVER4 archive:", name)
+          print("SHA-256:", expected)
+          build = root / "build-source"
+          if build.exists():
+              print("::error::Unexpected build-source directory already exists.")
+              sys.exit(1)
+          build.mkdir()
+          with zipfile.ZipFile(io.BytesIO(data)) as z:
+              for item in z.infolist():
+                  path = PurePosixPath(item.filename)
+                  mode = item.external_attr >> 16
+                  if path.is_absolute() or ".." in path.parts or stat.S_ISLNK(mode):
+                      raise SystemExit("Unsafe ZIP entry: " + item.filename)
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit("Corrupt ZIP entry: " + bad)
+              z.extractall(build)
+
+          project = build / "android-driver"
+          for required in ("settings.gradle", "app/build.gradle", "app/src/main/AndroidManifest.xml"):
+              if not (project / required).is_file():
+                  print("::error::Missing Android project file: " + required)
+                  sys.exit(1)
+          print("Android project extracted successfully:", project)
+          PY
+
+      - name: Compile and assemble APK
+        working-directory: build-source/android-driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Verify APK signature and identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=build-source/android-driver/app/build/outputs/apk/debug/app-debug.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > apk-info.txt
+          grep -F "package: name='ir.shahrnama.driver'" apk-info.txt
+          mkdir -p output
+          cp "$APK" output/SHAHRNAMA_DRIVER4_DEBUG.apk
+          sha256sum output/SHAHRNAMA_DRIVER4_DEBUG.apk | tee apk-sha256.txt
+          {
+            echo '### Shahrnama Driver 4 - debug APK'
+            echo 'APK signature verified. Download the APK under Artifacts.'
+            echo ''
+            echo 'Test build only; not a production release.'
+            echo ''
+            echo 'SHA-256:'
+            cat apk-sha256.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK for direct download
+        uses: actions/upload-artifact@v7
+        with:
+          path: output/SHAHRNAMA_DRIVER4_DEBUG.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
